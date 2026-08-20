@@ -420,24 +420,70 @@ CONFIG_MICRO_ROS_UART_NUM=2
 # end of micro-ROS example-app settings
 
 #
+# Scherentisch / Kamera / Vakuum Hardware
+#
+
+#
+# GPIO Pins
+#
+CONFIG_LIFT_ENDSTOP_UP_GPIO=4
+CONFIG_LIFT_ENDSTOP_DOWN_GPIO=13
+CONFIG_LIFT_SERVO_GPIO=32
+CONFIG_CAMERA_SERVO_GPIO=33
+CONFIG_VACUUM_RELAY_GPIO=25
+# end of GPIO Pins
+
+#
+# Endschalter- und Fahrtrichtungs-Logik
+#
+CONFIG_LIFT_ENDSTOP_ACTIVE_LOW=y
+CONFIG_LIFT_DIRECTION_UP_IS_INCREASE=y
+# end of Endschalter- und Fahrtrichtungs-Logik
+
+#
+# PWM Sicherheitsgrenzen (hart, gelten immer -- auch beim Jog)
+#
+CONFIG_SERVO_PULSE_ABS_MIN_US=500
+CONFIG_SERVO_PULSE_ABS_MAX_US=2500
+# end of PWM Sicherheitsgrenzen (hart, gelten immer -- auch beim Jog)
+
+#
+# Scherentisch-Servo Kalibrierung (Default, per /servo_config überschreibbar)
+#
+CONFIG_LIFT_PWM_STOP_US=1500
+CONFIG_LIFT_PWM_RUN_OFFSET_US=400
+CONFIG_LIFT_PWM_JOG_OFFSET_US=150
+CONFIG_LIFT_PWM_REENGAGE_OFFSET_US=200
+CONFIG_LIFT_TIMEOUT_MS=8000
+# end of Scherentisch-Servo Kalibrierung (Default, per /servo_config überschreibbar)
+
+#
+# Kamera-Servo Kalibrierung (Default, per /servo_config überschreibbar)
+#
+CONFIG_CAMERA_PWM_AT_0DEG_US=1000
+CONFIG_CAMERA_PWM_AT_90DEG_US=2000
+# end of Kamera-Servo Kalibrierung (Default, per /servo_config überschreibbar)
+
+CONFIG_SCISSOR_JOG_MAX_PULSE_MS=500
+# end of Scherentisch / Kamera / Vakuum Hardware
+
+#
 # micro-ROS Settings
 #
 CONFIG_MICRO_ROS_ESP_XRCE_DDS_MIDDLEWARE=y
 # CONFIG_MICRO_ROS_ESP_EMBEDDEDRTPS_MIDDLEWARE is not set
-CONFIG_MICRO_ROS_ESP_NETIF_WLAN=y
+# CONFIG_MICRO_ROS_ESP_NETIF_WLAN is not set
 # CONFIG_MICRO_ROS_ESP_NETIF_ENET is not set
-# CONFIG_MICRO_ROS_ESP_UART_TRANSPORT is not set
+CONFIG_MICRO_ROS_ESP_UART_TRANSPORT=y
 
 #
-# WiFi Configuration
+# UART Settings
 #
-CONFIG_ESP_WIFI_SSID="myssid"
-CONFIG_ESP_WIFI_PASSWORD="mypassword"
-CONFIG_ESP_MAXIMUM_RETRY=5
-# end of WiFi Configuration
-
-CONFIG_MICRO_ROS_AGENT_IP="192.168.1.100"
-CONFIG_MICRO_ROS_AGENT_PORT="8888"
+CONFIG_MICROROS_UART_TXD=1
+CONFIG_MICROROS_UART_RXD=3
+CONFIG_MICROROS_UART_RTS=-1
+CONFIG_MICROROS_UART_CTS=-1
+# end of UART Settings
 # end of micro-ROS Settings
 
 #

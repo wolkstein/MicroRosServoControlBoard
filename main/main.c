@@ -1,12 +1,14 @@
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <stdlib.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "driver/uart.h"
+#include "driver/gpio.h"
 
 #include <rcl/rcl.h>
 #include <rcl/error_handling.h>
@@ -14,16 +16,13 @@
 #include <rclc/executor.h>
 #include <rmw_microros/rmw_microros.h>
 #include <uxr/client/transport.h>
-#include <micro_ros_utilities/string_utilities.h>
 #include <std_msgs/msg/float32.h>
 #include <std_msgs/msg/bool.h>
-#include <std_msgs/msg/string.h>
+#include <std_msgs/msg/int32_multi_array.h>
 
-// TODO: once the lift drive type (DC motor+H-bridge vs. positional servo) and
-// GPIO wiring for lift servo, camera-tilt servo, up/down endstops and the
-// vacuum relay/pressure switch are decided, split the actual peripheral
-// drivers out into their own components (analogous to motor/, encoder/,
-// beep/ in ybMecanumWheelMicroRosBot) and call them from the callbacks below.
+#include "servo.h"
+#include "servo_config.h"
+#include "lift.h"
 
 // Custom UART transport for micro-ROS (identical to ybMecanumWheelMicroRosBot,
 // reuses the same ../extra_components micro-ROS build)
@@ -96,7 +95,7 @@ static const char *TAG = "MAIN";
 
 // Subscribers (commands in)
 rcl_subscription_t lift_cmd_subscriber;
-std_msgs__msg__Float32 msg_lift_cmd;
+std_msgs__msg__Bool msg_lift_cmd;
 
 rcl_subscription_t camera_tilt_subscriber;
 std_msgs__msg__Float32 msg_camera_tilt;
@@ -104,53 +103,218 @@ std_msgs__msg__Float32 msg_camera_tilt;
 rcl_subscription_t vacuum_cmd_subscriber;
 std_msgs__msg__Bool msg_vacuum_cmd;
 
-// Publishers (status out)
-rcl_publisher_t publisher_lift_state;
-std_msgs__msg__String msg_lift_state;
+rcl_subscription_t scissor_jog_subscriber;
+std_msgs__msg__Int32MultiArray msg_scissor_jog;
 
-rcl_publisher_t publisher_lift_endstop;
-std_msgs__msg__Bool msg_lift_endstop;
+rcl_subscription_t servo_config_subscriber;
+std_msgs__msg__Int32MultiArray msg_servo_config;
 
-rcl_publisher_t publisher_vacuum_pressure_ok;
-std_msgs__msg__Bool msg_vacuum_pressure_ok;
+// Publisher (telemetry out)
+rcl_publisher_t publisher_telemetry;
+std_msgs__msg__Int32MultiArray msg_telemetry;
 
-rcl_timer_t timer_status;
+rcl_timer_t timer_telemetry;
 
+/** Last commanded vacuum relay state, cached here purely for the /telemetry
+ *  array (the GPIO itself is the source of truth for actual hardware state). */
+static bool g_vacuum_on = false;
 
-// Subscriber callbacks -- TODO: wire up to real lift/servo/vacuum drivers
-void lift_cmd_callback(const void *msgin)
+/**
+ * @brief Configure the vacuum relay GPIO as output and ensure it starts off.
+ */
+static void vacuum_gpio_init(void)
 {
-    const std_msgs__msg__Float32 *msg = (const std_msgs__msg__Float32 *)msgin;
-    ESP_LOGI(TAG, "lift/cmd: %.2f", msg->data);
+    gpio_config_t io_conf = {};
+    io_conf.intr_type = GPIO_INTR_DISABLE;
+    io_conf.mode = GPIO_MODE_OUTPUT;
+    io_conf.pin_bit_mask = (1ULL << CONFIG_VACUUM_RELAY_GPIO);
+    io_conf.pull_down_en = 0;
+    io_conf.pull_up_en = 0;
+    gpio_config(&io_conf);
+    gpio_set_level(CONFIG_VACUUM_RELAY_GPIO, 0);
+    g_vacuum_on = false;
 }
 
+/** @brief Switch the vacuum pump relay on/off and update the cached telemetry state. */
+static void vacuum_set(bool on)
+{
+    gpio_set_level(CONFIG_VACUUM_RELAY_GPIO, on ? 1 : 0);
+    g_vacuum_on = on;
+}
+
+/**
+ * @brief Preallocate the fixed-size Int32MultiArray for /scissor/jog.
+ *
+ * micro-ROS does not reallocate on receive -- the deserializer only ever
+ * writes up to msg->data.capacity, so the buffer must exist before the
+ * executor starts spinning.
+ */
+static void scissor_jog_ros_init(void)
+{
+    msg_scissor_jog.data.data = (int32_t *)malloc(4 * sizeof(int32_t));
+    msg_scissor_jog.data.size = 0;
+    msg_scissor_jog.data.capacity = 4;
+}
+
+/** @brief Preallocate the fixed-size Int32MultiArray for /servo_config. See scissor_jog_ros_init(). */
+static void servo_config_ros_init(void)
+{
+    msg_servo_config.data.data = (int32_t *)malloc(9 * sizeof(int32_t));
+    msg_servo_config.data.size = 0;
+    msg_servo_config.data.capacity = 9;
+}
+
+/** @brief Preallocate the fixed-size Int32MultiArray used to publish /telemetry. */
+static void telemetry_ros_init(void)
+{
+    msg_telemetry.data.data = (int32_t *)malloc(6 * sizeof(int32_t));
+    msg_telemetry.data.size = 0;
+    msg_telemetry.data.capacity = 6;
+}
+
+/**
+ * @brief /lift/cmd callback (std_msgs/Bool): true = auf (open), false = zu (close).
+ *
+ * All movement logic (driving the servo, watching endstops/timeout) happens
+ * on-device in the lift component -- this callback only ever triggers it.
+ */
+void lift_cmd_callback(const void *msgin)
+{
+    const std_msgs__msg__Bool *msg = (const std_msgs__msg__Bool *)msgin;
+    if (msg->data) Lift_Command_Open();
+    else Lift_Command_Close();
+}
+
+/**
+ * @brief /camera/tilt callback (std_msgs/Float32): target pitch in degrees,
+ *        0 = level with the robot frame, 90 = pointing straight up.
+ *
+ * Linearly maps the clamped angle onto the calibrated pulse-width endpoints
+ * from servo_config (defaults from Kconfig, overridable via /servo_config).
+ */
 void camera_tilt_callback(const void *msgin)
 {
     const std_msgs__msg__Float32 *msg = (const std_msgs__msg__Float32 *)msgin;
-    ESP_LOGI(TAG, "camera/tilt: %.2f", msg->data);
+    float deg = msg->data;
+    if (deg < 0.0f) deg = 0.0f;
+    if (deg > 90.0f) deg = 90.0f;
+
+    int pwm_min = ServoConfig_Get_CameraPwmMinUs();
+    int pwm_max = ServoConfig_Get_CameraPwmMaxUs();
+    int pulse_us = pwm_min + (int)((pwm_max - pwm_min) * (deg / 90.0f));
+    Servo_Set_Pulse_Us(SERVO_CHANNEL_CAMERA, pulse_us);
 }
 
+/** @brief /vacuum/cmd callback (std_msgs/Bool): true = on, false = off. */
 void vacuum_cmd_callback(const void *msgin)
 {
     const std_msgs__msg__Bool *msg = (const std_msgs__msg__Bool *)msgin;
-    ESP_LOGI(TAG, "vacuum/cmd: %d", (int)msg->data);
+    vacuum_set(msg->data);
 }
 
-// Periodic status publisher -- TODO: replace placeholder values with real
-// lift state machine / endstop GPIO reads / vacuum pressure switch reads
-void timer_status_callback(rcl_timer_t *timer, int64_t last_call_time)
+/**
+ * @brief /scissor/jog callback (std_msgs/Int32MultiArray, 4 values):
+ *        [target, direction, amount, raw_pulse_us]. Maintenance/emergency
+ *        path that deliberately ignores endstops and the normal auf/zu
+ *        state machine.
+ *
+ * target: 0 = lift servo, 1 = camera servo.
+ * direction: for target=0 (and only if raw_pulse_us is 0/unset), -1/+1 =
+ *            raw hardware jog direction, 0 = hold exactly at the configured
+ *            neutral/stop pulse instead (see Lift_Jog()). For target=1,
+ *            -1/+1 degree step direction for the camera servo (0 is a
+ *            no-op). Ignored for target=0 when raw_pulse_us is set.
+ * amount: for target=0, pulse/hold duration in ms (clamped to
+ *         CONFIG_SCISSOR_JOG_MAX_PULSE_MS, `0` stops immediately); for
+ *         target=1, degrees to step the camera servo by.
+ * raw_pulse_us: only used for target=0. If >0, overrides direction/the
+ *         configured jog offset entirely and holds exactly this pulse width
+ *         (still hard-safety-clamped) for `amount` ms -- lets an operator
+ *         manually probe values directly, e.g. to find PWM_STOP_US, without
+ *         touching /servo_config first. `0` (or negative) means "not set".
+ */
+void scissor_jog_callback(const void *msgin)
+{
+    const std_msgs__msg__Int32MultiArray *msg = (const std_msgs__msg__Int32MultiArray *)msgin;
+    if (msg->data.size != 4)
+    {
+        ESP_LOGE(TAG, "scissor/jog: expected 4 values, got %u", (unsigned)msg->data.size);
+        return;
+    }
+
+    int32_t target = msg->data.data[0];
+    int32_t direction = msg->data.data[1];
+    int32_t amount = msg->data.data[2];
+    int32_t raw_pulse_us = msg->data.data[3];
+
+    if (target == 0)
+    {
+        Lift_Jog((int)direction, (int)amount, (int)raw_pulse_us);
+    }
+    else if (target == 1)
+    {
+        int pwm_min = ServoConfig_Get_CameraPwmMinUs();
+        int pwm_max = ServoConfig_Get_CameraPwmMaxUs();
+        float us_per_deg = (pwm_max - pwm_min) / 90.0f;
+        int sign = (direction > 0) ? 1 : (direction < 0 ? -1 : 0);
+        int delta_us = (int)(sign * amount * us_per_deg);
+        Servo_Set_Pulse_Us(SERVO_CHANNEL_CAMERA, Servo_Get_Pulse_Us(SERVO_CHANNEL_CAMERA) + delta_us);
+    }
+    else
+    {
+        ESP_LOGE(TAG, "scissor/jog: unknown target %ld", (long)target);
+    }
+}
+
+/**
+ * @brief /servo_config callback (std_msgs/Int32MultiArray, 9 values):
+ *        [camera_pwm_min_us, camera_pwm_max_us, lift_pwm_stop_us,
+ *         lift_pwm_run_offset_us, lift_pwm_jog_offset_us,
+ *         lift_pwm_reengage_offset_us, lift_timeout_ms,
+ *         lift_endstop_active_low, lift_direction_up_is_increase].
+ *
+ * Persists the new calibration to NVS via ServoConfig_Save(). Also
+ * immediately re-applies the (possibly new) lift_pwm_stop_us to the
+ * physical lift servo output if it's currently at rest (see
+ * Lift_Refresh_Rest_Output()) -- otherwise /telemetry would keep showing
+ * the previously-applied pulse until an unrelated movement happens to pick
+ * up the new value, which is confusing while probing for the stop pulse
+ * via /scissor/jog + /telemetry.
+ */
+void servo_config_callback(const void *msgin)
+{
+    const std_msgs__msg__Int32MultiArray *msg = (const std_msgs__msg__Int32MultiArray *)msgin;
+    if (msg->data.size != 9)
+    {
+        ESP_LOGE(TAG, "servo_config: expected 9 values, got %u", (unsigned)msg->data.size);
+        return;
+    }
+
+    ServoConfig_Save(msg->data.data[0], msg->data.data[1], msg->data.data[2],
+                      msg->data.data[3], msg->data.data[4], msg->data.data[5],
+                      msg->data.data[6], msg->data.data[7], msg->data.data[8]);
+    Lift_Refresh_Rest_Output();
+}
+
+/**
+ * @brief Periodic /telemetry publisher (std_msgs/Int32MultiArray, 6 values):
+ *        [lift_state, endstop_up, endstop_down, lift_pwm_us, camera_pwm_us,
+ *         vacuum_state]. See lift_state_t in lift.h for the state enum.
+ */
+void timer_telemetry_callback(rcl_timer_t *timer, int64_t last_call_time)
 {
     RCLC_UNUSED(last_call_time);
     if (timer == NULL) return;
 
-    msg_lift_state.data = micro_ros_string_utilities_set(msg_lift_state.data, "UNKNOWN");
-    RCSOFTCHECK(rcl_publish(&publisher_lift_state, &msg_lift_state, NULL));
+    msg_telemetry.data.data[0] = (int32_t)Lift_Get_State();
+    msg_telemetry.data.data[1] = Lift_Get_Endstop_Up() ? 1 : 0;
+    msg_telemetry.data.data[2] = Lift_Get_Endstop_Down() ? 1 : 0;
+    msg_telemetry.data.data[3] = Servo_Get_Pulse_Us(SERVO_CHANNEL_LIFT);
+    msg_telemetry.data.data[4] = Servo_Get_Pulse_Us(SERVO_CHANNEL_CAMERA);
+    msg_telemetry.data.data[5] = g_vacuum_on ? 1 : 0;
+    msg_telemetry.data.size = 6;
 
-    msg_lift_endstop.data = false;
-    RCSOFTCHECK(rcl_publish(&publisher_lift_endstop, &msg_lift_endstop, NULL));
-
-    msg_vacuum_pressure_ok.data = false;
-    RCSOFTCHECK(rcl_publish(&publisher_vacuum_pressure_ok, &msg_vacuum_pressure_ok, NULL));
+    RCSOFTCHECK(rcl_publish(&publisher_telemetry, &msg_telemetry, NULL));
 }
 
 // micro ros processes tasks
@@ -198,11 +362,11 @@ void micro_ros_task(void *arg)
     rcl_node_t node;
     RCCHECK(rclc_node_init_default(&node, "ScheerenLift_Node", ROS_NAMESPACE, &support));
 
-    // Subscriber /lift/cmd (std_msgs/Float32, 0.0-1.0)
+    // Subscriber /lift/cmd (std_msgs/Bool: true=auf, false=zu)
     RCCHECK(rclc_subscription_init_default(
         &lift_cmd_subscriber,
         &node,
-        ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32),
+        ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Bool),
         "lift/cmd"));
 
     // Subscriber /camera/tilt (std_msgs/Float32, 0-90 deg)
@@ -219,41 +383,41 @@ void micro_ros_task(void *arg)
         ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Bool),
         "vacuum/cmd"));
 
-    // Publisher /lift/state (std_msgs/String: UP/DOWN/MOVING/ERROR)
-    RCCHECK(rclc_publisher_init_default(
-        &publisher_lift_state,
+    // Subscriber /scissor/jog (std_msgs/Int32MultiArray, 4 values)
+    RCCHECK(rclc_subscription_init_default(
+        &scissor_jog_subscriber,
         &node,
-        ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String),
-        "lift/state"));
+        ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32MultiArray),
+        "scissor/jog"));
 
-    // Publisher /lift/endstop (std_msgs/Bool)
-    RCCHECK(rclc_publisher_init_default(
-        &publisher_lift_endstop,
+    // Subscriber /servo_config (std_msgs/Int32MultiArray, 9 values)
+    RCCHECK(rclc_subscription_init_default(
+        &servo_config_subscriber,
         &node,
-        ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Bool),
-        "lift/endstop"));
+        ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32MultiArray),
+        "servo_config"));
 
-    // Publisher /vacuum/pressure_ok (std_msgs/Bool)
+    // Publisher /telemetry (std_msgs/Int32MultiArray, 6 values)
     RCCHECK(rclc_publisher_init_default(
-        &publisher_vacuum_pressure_ok,
+        &publisher_telemetry,
         &node,
-        ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Bool),
-        "vacuum/pressure_ok"));
+        ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32MultiArray),
+        "telemetry"));
 
-    // create timer. Publishes status topics at 10Hz
-    const unsigned int status_timer_timeout = 100;
+    // create timer. Publishes /telemetry at 5Hz
+    const unsigned int telemetry_timer_timeout = 200;
     RCCHECK(rclc_timer_init_default2(
-        &timer_status,
+        &timer_telemetry,
         &support,
-        RCL_MS_TO_NS(status_timer_timeout),
-        timer_status_callback, true));
+        RCL_MS_TO_NS(telemetry_timer_timeout),
+        timer_telemetry_callback, true));
 
-    // create executor. Handle count must cover 3 subscriptions + 1 timer.
+    // create executor. Handle count must cover 5 subscriptions + 1 timer.
     rclc_executor_t executor;
-    int handle_num = 4;
+    int handle_num = 6;
     RCCHECK(rclc_executor_init(&executor, &support.context, handle_num, &allocator));
 
-    RCCHECK(rclc_executor_add_timer(&executor, &timer_status));
+    RCCHECK(rclc_executor_add_timer(&executor, &timer_telemetry));
 
     RCCHECK(rclc_executor_add_subscription(
         &executor,
@@ -276,6 +440,20 @@ void micro_ros_task(void *arg)
         &vacuum_cmd_callback,
         ON_NEW_DATA));
 
+    RCCHECK(rclc_executor_add_subscription(
+        &executor,
+        &scissor_jog_subscriber,
+        &msg_scissor_jog,
+        &scissor_jog_callback,
+        ON_NEW_DATA));
+
+    RCCHECK(rclc_executor_add_subscription(
+        &executor,
+        &servo_config_subscriber,
+        &msg_servo_config,
+        &servo_config_callback,
+        ON_NEW_DATA));
+
     // Loop the microROS task
     while (1)
     {
@@ -287,9 +465,9 @@ void micro_ros_task(void *arg)
     RCCHECK(rcl_subscription_fini(&lift_cmd_subscriber, &node));
     RCCHECK(rcl_subscription_fini(&camera_tilt_subscriber, &node));
     RCCHECK(rcl_subscription_fini(&vacuum_cmd_subscriber, &node));
-    RCCHECK(rcl_publisher_fini(&publisher_lift_state, &node));
-    RCCHECK(rcl_publisher_fini(&publisher_lift_endstop, &node));
-    RCCHECK(rcl_publisher_fini(&publisher_vacuum_pressure_ok, &node));
+    RCCHECK(rcl_subscription_fini(&scissor_jog_subscriber, &node));
+    RCCHECK(rcl_subscription_fini(&servo_config_subscriber, &node));
+    RCCHECK(rcl_publisher_fini(&publisher_telemetry, &node));
     RCCHECK(rcl_node_fini(&node));
 
     vTaskDelete(NULL);
@@ -297,10 +475,14 @@ void micro_ros_task(void *arg)
 
 void app_main(void)
 {
-    // TODO: init lift drive, camera-tilt servo, endstop GPIOs and vacuum
-    // relay/pressure switch here once their components exist.
+    vacuum_gpio_init();
+    ServoConfig_Init();
+    Servo_Init();
+    Lift_Init();
 
-    msg_lift_state.data = micro_ros_string_utilities_init("");
+    scissor_jog_ros_init();
+    servo_config_ros_init();
+    telemetry_ros_init();
 
     // Start microROS task
     xTaskCreate(micro_ros_task,
